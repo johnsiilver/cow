@@ -4,8 +4,9 @@
 //
 // Share or ShareReadOnly registers a new handle without copying the collection. Assignment aliases the same handle.
 // Serialize operations on a handle and its assignment aliases; give each concurrent user its own share. Drop a handle
-// when finished: garbage collection does not unregister abandoned handles. Dropping a handle invalidates its assignment
-// aliases, but not its shares. Zero and dropped handles panic on use.
+// when finished: garbage collection does not unregister abandoned handles. Forgetting costs an unnecessary copy on a
+// later write, never correctness. Dropping a handle invalidates its assignment aliases, but not its shares. Zero and
+// dropped handles panic on use.
 //
 // Read provides a stable view for the duration of a callback. Do not re-enter that handle from the callback, or use the
 // view or its iterator after returning. Snapshot makes a durable read-only copy; Copy exports independent native storage.

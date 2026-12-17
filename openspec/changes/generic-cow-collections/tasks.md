@@ -28,3 +28,4 @@
 - [x] 4.1 Reject invalid edits before they can cause another holder to detach. Cover overlapping writes and retain the separate post-admission panic cleanup test.
 - [x] 4.2 Measure native map cloning versus reinsertion for dense and sparse first writes, including delete-first detachment. Adopt the measured backend and document its trade-off.
 - [x] 4.3 Provide a routine test target covering the normal and instrumented race suites, and measure parallel read-only handles against snapshots and a locked native collection.
+- [x] 4.4 Replace the default policy's gate and read pins with an atomic holder count. Verify under `-race`, with only the count ordering them, that a writer reusing storage never overlaps a sibling's reads, copies, or drop; verify a forgotten handle costs one copy. Remeasure shared reads, sharing, and the multi-access workloads.
