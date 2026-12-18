@@ -1,6 +1,11 @@
 package cow
 
-import "sync"
+// This package uses the standard sync rather than gostdlib/base's: only Mutex is needed, which base aliases, and linking
+// base grows a small program from 2 MB to 55 MB.
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Option configures a new editor. Its zero value selects the default copy-on-shared-ownership policy.
 type Option struct{ multi bool }
@@ -29,9 +34,12 @@ type holder[S any] struct {
 	multi bool
 }
 
+// Under the default policy data is immutable while holders > 1, so only holders is used. A holder that loads 1 is alone:
+// each former holder finished with data before its decrement, and only the survivor could register another. The gate and
+// the fields it guards exist for WithMultiAccessCopy, whose writers change data that others still hold.
 type version[S any] struct {
+	holders atomic.Int64
 	mu      sync.Mutex
-	holders int
 	readers int
 	writing bool
 	done    chan struct{} // Broadcast on write completion; allocated only when someone actually waits.
@@ -58,24 +66,19 @@ func (h *holder[S]) share() *holder[S] {
 		if h.v == nil {
 			h.v = new(version[S])
 		}
-		h.v.data, h.v.holders, h.state = h.local, 2, shared
+		h.v.data, h.state = h.local, shared
+		h.v.holders.Store(2)
 		var zero S
 		h.local = zero
 	} else {
-		v := h.v
-		v.mu.Lock()
-		v.holders++
-		v.mu.Unlock()
+		h.v.holders.Add(1)
 	}
 	return &holder[S]{v: h.v, state: shared, multi: h.multi}
 }
 
 func (h *holder[S]) drop() {
 	if !h.exclusive() {
-		v := h.v
-		v.mu.Lock()
-		v.holders--
-		v.mu.Unlock()
+		h.v.holders.Add(-1)
 	}
 	*h = holder[S]{state: dropped}
 }
@@ -97,14 +100,16 @@ func (v *version[S]) lockStable(h *holder[S]) (waited bool) {
 	return waited
 }
 
-// reclaim runs under the stable version's gate. Every foreign waiter and copying writer is still a registered holder.
+// reclaim runs under the stable version's gate, if the policy has one. Every foreign waiter and copying writer is still a
+// registered holder.
 func (h *holder[S]) reclaim(v *version[S]) bool {
-	if v.holders != 1 || v.readers != 0 {
+	if v.holders.Load() != 1 || v.readers != 0 {
 		return false
 	}
 	h.local, h.state = v.data, owned
 	var zero S
-	v.data, v.holders = zero, 0
+	v.data = zero
+	v.holders.Store(0)
 	return true
 }
 
@@ -113,6 +118,12 @@ func (h *holder[S]) load() (S, *version[S]) {
 		return h.local, nil
 	}
 	v := h.v
+	if !h.multi {
+		if h.reclaim(v) {
+			return h.local, nil
+		}
+		return v.data, nil
+	}
 	v.lockStable(h)
 	if h.reclaim(v) {
 		v.mu.Unlock()
@@ -148,7 +159,7 @@ func (v *version[S]) admit(h *holder[S], changes func(S) bool) admission {
 	if h.reclaim(v) {
 		return reclaimed
 	}
-	if v.readers != 0 || !h.multi || waited {
+	if v.readers != 0 || waited {
 		v.readers++
 		return detach
 	}
@@ -174,6 +185,10 @@ func (h *holder[S]) modify(changes func(S) bool, edit func(src S, private bool) 
 		return
 	}
 	v := h.v
+	if !h.multi {
+		h.modifyImmutable(v, changes, edit)
+		return
+	}
 	switch v.admit(h, changes) {
 	case reclaimed:
 		h.local = edit(h.local, false)
@@ -186,6 +201,21 @@ func (h *holder[S]) modify(changes func(S) bool, edit func(src S, private bool) 
 	}
 }
 
+// modifyImmutable needs no cleanup on panic: until the edit succeeds, h stays registered on an untouched version.
+func (h *holder[S]) modifyImmutable(v *version[S], changes func(S) bool, edit func(src S, private bool) S) {
+	if !changes(v.data) {
+		return
+	}
+	if h.reclaim(v) {
+		h.local = edit(h.local, false)
+		return
+	}
+	h.observe(copyPinned)
+	h.local = edit(v.data, true)
+	h.v, h.state = nil, owned
+	v.holders.Add(-1) // Last, so no sibling can write in place while the copy is being read.
+}
+
 func (h *holder[S]) editPrivate(v *version[S], edit func(S, bool) S) {
 	var candidate S
 	commit := false
@@ -193,7 +223,7 @@ func (h *holder[S]) editPrivate(v *version[S], edit func(S, bool) S) {
 		v.mu.Lock()
 		if commit {
 			h.local, h.v, h.state = candidate, nil, owned
-			v.holders--
+			v.holders.Add(-1)
 		}
 		v.readers--
 		v.mu.Unlock()

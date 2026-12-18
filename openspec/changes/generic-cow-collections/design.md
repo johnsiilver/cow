@@ -97,18 +97,22 @@ Validate the count before classifying a short write. For `n < 0` or `n > len(p)`
 
 ### 2. Admit access before touching native storage
 
-Start with a private holder and a native `[]T` or `map[K]V`: no mutex or atomic reader count on the never-shared path. On the first share, promote the **header as well as the payload** to a common version record. Otherwise a conditional-mode append that reallocates, a truncate, or a clear would be invisible to an idle sibling. Each holder inherits the same immutable policy; the version tracks holder count, active readers, and the in-place writer claim. Shares point directly to versions, never through a chain of parent handles.
+Start with a private holder and a native `[]T` or `map[K]V`: no mutex or atomic reader count on the never-shared path. On the first share, promote the **header as well as the payload** to a common version record. Otherwise a conditional-mode append that reallocates, a truncate, or a clear would be invisible to an idle sibling. Each holder inherits the same immutable policy; the version tracks its holder count in an atomic and, for multi-access mode only, active readers and the in-place writer claim. Shares point directly to versions, never through a chain of parent handles.
 
 Both kinds of share increment the current version's holder count. `Drop()` unregisters its holder once, clears its reference, and marks it invalid. No step scans siblings. An in-place write claim and a foreign read pin must **never coexist**. A writer preparing a private version is still a registered holder **and** a reader of the source until commit. A sibling must not see “sole holder” while that copy is in progress.
 
-Use a short mutex (the gate) per shared version. Only in-place writers have waiters: the first waiter creates a channel under the gate, and the writer closes it on exit to wake everyone waiting on that write. The gate guards admission, registration, and publication; do not hold it across callbacks or bulk copies.
+**Default mode needs only the atomic holder count.** Shared data is immutable while more than one holder is registered, so reads take no lock and no pin. A writer that loads a count of one is alone: each former holder finished with the data before its atomic decrement, and only the survivor itself could register another holder. It can therefore reclaim and edit in place. Otherwise it validates the edit, copies, and decrements the count **after** the copy, so that no sibling can write in place while the copy is still reading. A panic before that point leaves the writer registered on an untouched version. A forgotten `Drop` keeps the count high, which costs an unnecessary copy on a later write but does not slow reads.
+
+**Multi-access mode also needs a gate and pins,** because its writers change data that others still hold. The rest of this section describes that mode, except that rejecting invalid edits, eliding no-ops, and committing only a successful candidate apply to both. `Share` and `Drop` use the atomic count without the gate in either mode: the caller's own registration keeps the count from reaching one under a sibling until the decrement.
+
+Use a short mutex (the gate) per shared version. Only in-place writers have waiters: the first waiter creates a channel under the gate, and the writer closes it on exit to wake everyone waiting on that write. The gate guards admission and publication; do not hold it across callbacks or bulk copies.
 
 1. **Admit a read.** Wait for any in-place write to finish, then pin before unlocking if still shared. `At`, `Get`, and `Len` access the shared data outside the gate under that pin, then unpin. Nothing waits on readers: a conflicting writer copies instead. Overlap of call timestamps alone promises nothing. `Read`, `Snapshot`, `Copy`, read-only-handle `Edit`, and `WriteBytes` protect their entire access. Scoped views reuse the enclosing pin; independent snapshots need none.
-2. **Admit a write.** Under the gate, remember an observed in-place writer **before** waiting. Recheck the state after every wake; inspect data only when stable. Reject invalid slice bounds, append length overflow, and dynamically unhashable map keys before reserving a write claim or copy pin. Otherwise a *different* writer could see the rejected operation as a conflict and split unnecessarily. Elide no-ops at the same point. If B is now sole with no foreign access, edit in place. If still shared, split in default mode; in multi-access mode split on a current read pin or the remembered writer conflict. Record the chosen pin or claim before unlocking.
+2. **Admit a write.** Under the gate, remember an observed in-place writer **before** waiting. Recheck the state after every wake; inspect data only when stable. Reject invalid slice bounds, append length overflow, and dynamically unhashable map keys before reserving a write claim or copy pin. Otherwise a *different* writer could see the rejected operation as a conflict and split unnecessarily. Elide no-ops at the same point. If B is now sole with no foreign access, edit in place. If still shared, split on a current read pin or the remembered writer conflict, and otherwise claim the in-place write. Record the chosen pin or claim before unlocking.
 3. **Prepare and commit a split.** B holds its source pin and registration while it copies the stable data and applies the edit to an unpublished candidate outside the gate. On success, under the source gate, rebind B to the private version, decrement the old holder count and release the pin as one transition. On failure discard the candidate, release the pin, and leave B on the old version. If two default-mode writers both see two holders before either commits, both can legitimately make a copy; counts are per admitted edit, not per group of concurrent calls.
 4. **Release on every exit.** Gate scopes, pins, and in-place claims need panic-safe cleanup, including validation or a missing-key check under the gate. A bad index, truncate length, or dynamically unhashable interface key must not change contents, nil state, or membership. For example, don't publish a new map for a first insertion into a nil map until that insertion succeeds. Propagate the original panic; do not promise to undo user callback side effects or recover from fatal runtime failures. `Share` binds to a committed version.
 
-On read or write admission a **sole survivor** can reclaim the header without copying or locking on subsequent access. Under the stable version's gate it must observe exactly one holder, no readers, and no in-place writer. A foreign waiter or copying writer still counts as a holder, so it cannot be overlooked. Keep the empty version record for that holder's next share; never infer exclusive access from an unsynchronized count.
+On read or write admission a **sole survivor** can reclaim the header without copying or locking on subsequent access. It must observe exactly one holder and, in multi-access mode, do so under the stable version's gate with no readers and no in-place writer. A foreign waiter or copying writer still counts as a holder, so it cannot be overlooked. Keep the empty version record for that holder's next share; never infer exclusive access from a count that is not read atomically.
 
 The caller serializes access through one holder and its assignment aliases, including sharing and dropping. Do not re-enter that holder during its `Read` callback. To hand objects around, give each concurrent user its own writable or read-only share and publish it with normal Go synchronization. Any of them can share again without consulting the original creator.
 
@@ -144,24 +148,24 @@ Any such path needs Go-version/build tags, runtime CPU-feature dispatch, exact b
 
 ### Measurements for the portable implementation
 
-Go 1.27.0, darwin/arm64, Apple M1 Max (10 cores). From the module root, run `go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=10` on a native host and summarize with `benchstat`. Use `go test -race ./...` for the race suite and `go test -race -tags=cowtest .` for the deterministic admission tests. The default benchmark build contains neither the hook nor its counters.
+Go 1.27.0, darwin/arm64, Apple M1 Max (10 cores). From the module root, run `go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=15` on a native host and summarize with `benchstat`. Use `go test -race ./...` for the race suite and `go test -race -tags=cowtest .` for the deterministic admission tests. The default benchmark build contains neither the hook nor its counters.
 
 | Workload | Median time | Allocation |
 |---|---:|---:|
-| Native slice: point read / overwrite | 2.90 / 2.20 ns | 0 B/op |
-| `RWMutex` slice: point read / overwrite | 14.6 / 20.3 ns | 0 B/op |
-| Never-shared slice: point read / overwrite | 5.38 / 4.90 ns | 0 B/op |
-| Formerly shared, now sole slice: point read / overwrite | 5.41 / 4.98 ns | 0 B/op |
-| Native map: lookup / overwrite | 2.79 / 5.10 ns | 0 B/op |
-| `RWMutex` map: lookup / overwrite | 14.7 / 19.7 ns | 0 B/op |
-| Never-shared map: lookup / overwrite | 4.75 / 9.33 ns | 0 B/op |
-| Formerly shared, now sole map: lookup / overwrite | 4.65 / 9.40 ns | 0 B/op |
-| Share, edit one byte of 1 KiB, drop: default / multi-idle / multi-reader | 204 / 69 / 196 ns | 1,072 / 48 / 1,072 B/op |
-| 1 KiB byte-slice snapshot / 1,024-entry integer map snapshot | 149 ns / 5.43 µs | 1 KiB / 36.1 KiB per snapshot |
-| Parallel conditional writers sharing a 1 KiB source | 536 ns | 926 B/op; overlap is scheduler-dependent |
-| `WriteBytes`: native `Write` / editor / shared read-only / snapshot / scoped view | 2.18 / 5.93 / 28.57 / 4.24 / 4.27 ns | 0 B/op for all five concrete calls |
+| Native slice: point read / overwrite | 2.87 / 2.22 ns | 0 B/op |
+| `RWMutex` slice: point read / overwrite | 14.8 / 19.8 ns | 0 B/op |
+| Never-shared slice: point read / overwrite | 5.49 / 4.95 ns | 0 B/op |
+| Formerly shared, now sole slice: point read / overwrite | 5.49 / 5.02 ns | 0 B/op |
+| Native map: lookup / overwrite | 2.78 / 4.96 ns | 0 B/op |
+| `RWMutex` map: lookup / overwrite | 14.6 / 19.8 ns | 0 B/op |
+| Never-shared map: lookup / overwrite | 4.64 / 9.52 ns | 0 B/op |
+| Formerly shared, now sole map: lookup / overwrite | 4.57 / 9.64 ns | 0 B/op |
+| Share, edit one byte of 1 KiB, drop: default / multi-idle / multi-reader | 171 / 50 / 202 ns | 1,072 / 48 / 1,072 B/op |
+| 1 KiB byte-slice snapshot / 1,024-entry integer map snapshot | 216 ns / 6.08 µs | 1 KiB / 36.1 KiB per snapshot |
+| Parallel conditional writers sharing a 1 KiB source | 460 ns | 1,041 B/op; overlap is scheduler-dependent |
+| `WriteBytes`: native `Write` / editor / shared read-only / snapshot / scoped view | 2.23 / 5.97 / 6.30 / 4.30 / 4.29 ns | 0 B/op for all five concrete calls |
 
-Reclaiming the sole holder reduced its steady-state access from 27–29 ns to the never-shared range. Ten interleaved 300 ms samples of the shared edit workloads found no statistically significant regression; those are the shared edit medians above. Dispatching `WriteBytes` directly to the source retained the public `ByteSource` signature and eliminated the 24-byte interface box on snapshots and scoped views.
+Reclaiming the sole holder reduced its steady-state access from 27–29 ns to the never-shared range. Dispatching `WriteBytes` directly to the source retained the public `ByteSource` signature and eliminated the 24-byte interface box on snapshots and scoped views.
 
 **First shared map edits.** Ten interleaved 100 ms samples, 1,024 live entries. The insert/delete workload detaches on insert and then deletes privately; delete-first measures detachment on delete. Eager uses native `maps.Clone` and the same edits without handle bookkeeping.
 
@@ -175,7 +179,19 @@ Reclaiming the sole holder reduced its steady-state access from 27–29 ns to th
 
 The sparse map once held 65,536 keys; all but every 64th key were deleted before timing. `maps.Clone` can retain that table capacity. Go exposes no portable capacity query for an arbitrary native map. For a known heavily pruned input that will split repeatedly, compact it **once** before taking it: `m := make(map[K]V, len(src)); maps.Copy(m, src); w := cow.TakeMap(m)`. The default optimizes dense maps rather than charging every detach for compaction.
 
-**Concurrent reads without writers.** `BenchmarkParallelReads` gives each worker its own read-only handle or uses a single already-built snapshot. At 10 workers, aggregate ns/op (shared / `RWMutex` / snapshot) was 267 / 132 / 0.44 for slice `At` and 274 / 124 / 2.58 for map `Get`. These are throughput figures, not individual lookup latency. A live point read pays to register and release its pin; use `Read` to amortize admission across several lookups, or a snapshot if readers can reuse a frozen version.
+**Concurrent reads without writers.** `BenchmarkParallelReads` gives each worker its own read-only handle or uses a single already-built snapshot. At 10 workers, aggregate ns/op (shared / `RWMutex` / snapshot) was 0.66 / 114 / 0.50 for slice `At` and 3.42 / 122 / 4.08 for map `Get`, with the cow figures varying by up to 12% between samples. These are throughput figures, not individual lookup latency. They use the default policy, whose shared reads take no lock. In multi-access mode a live point read still registers and releases a pin; use `Read` to amortize admission across several lookups, or a snapshot if readers can reuse a frozen version.
+
+**Atomic holder count versus the gate in default mode.** Eight interleaved 100 ms samples at `GOMAXPROCS=8`.
+
+| Workload | Gate and pins | Atomic count |
+|---|---:|---:|
+| Shared slice point read: default / multi-access | 27.9 / 27.8 ns | 5.28 / 27.9 ns |
+| Parallel shared reads: slice / map | 287 / 287 ns | 0.59 / 2.97 ns |
+| Share and drop | 35.4 ns | 19.0 ns |
+| Share, edit one byte of 1 KiB, drop: default / multi-idle | 183 / 66.9 ns | 156 / 48.2 ns |
+| Parallel conditional writers sharing a 1 KiB source | 488 ns, 671 B/op | 404 ns, 926 B/op |
+
+**Standard `sync` instead of `gostdlib/base`.** The package needs only `Mutex`, which `base` aliases. Linking `base` for it grew a small program from 2.4 to 54.8 MB, from 60 to 839 packages, and from 4 to 25 MB of resident memory at startup. Cloning 1 KiB with `slices.Clone` went from 130 to 206 ns, because each GC cycle has more to scan; with the GC off the two match.
 
 **Backend decision:** keep typed Go `copy` and standard map operations. The 64 KiB detach CPU profile did not identify byte movement as the dominant cost, and the competing-writer mutex profile showed contention in admission and commit. There is no measured end-to-end win for `unsafe`, assembly, or SIMD. The suite cross-builds for linux/amd64; native amd64 measurements remain outstanding rather than treating translation or cross-compilation as a benchmark.
 

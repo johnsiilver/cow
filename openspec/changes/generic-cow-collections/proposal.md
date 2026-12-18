@@ -23,4 +23,4 @@ None.
 
 ## Impact
 
-The package is its own module, `github.com/johnsiilver/cow`, with `go 1.27.0` in its `go.mod`. The portable implementation uses only the standard library, so the module has no dependencies.
+The package is its own module, `github.com/johnsiilver/cow`, with `go 1.27.0` in its `go.mod`. It uses the standard `sync` rather than the one in `github.com/gostdlib/base`; the [design](design.md#measurements-for-the-portable-implementation) records why.
